@@ -16,27 +16,42 @@ private struct DocumentArchive: Codable {
     var selectedPatchID: UUID?
 }
 public extension EditorDocument {
-    func archive() throws -> Data {
-        var images: [Data] = [], indices: [ObjectIdentifier: Int] = [:]
-        func imageIndex(_ image: CGImage) throws -> Int {
-            let key = ObjectIdentifier(image)
-            if let i = indices[key] { return i }
-            let data = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { throw CocoaError(.fileWriteUnknown) }
-            CGImageDestinationAddImage(dest, image, nil)
-            guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
-            let i = images.count; images.append(data as Data); indices[key] = i; return i
+    /// Value snapshots share only immutable CGImages across threads.
+    struct ArchiveSource: @unchecked Sendable {
+        fileprivate let state: State
+        fileprivate let undo: [State]
+        fileprivate let redo: [State]
+        fileprivate let selectedPatchID: UUID?
+
+        public func encode() throws -> Data {
+            var images: [Data] = [], indices: [ObjectIdentifier: Int] = [:]
+            func imageIndex(_ image: CGImage) throws -> Int {
+                let key = ObjectIdentifier(image)
+                if let i = indices[key] { return i }
+                let data = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { throw CocoaError(.fileWriteUnknown) }
+                CGImageDestinationAddImage(dest, image, nil)
+                guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
+                let i = images.count; images.append(data as Data); indices[key] = i; return i
+            }
+            func snapshot(_ state: State) throws -> DocumentArchive.Snapshot {
+                try .init(base: imageIndex(state.base), annotations: state.annotations, patches: state.patches.map {
+                    try .init(id: $0.id, image: imageIndex($0.image), rect: $0.rect, vacated: $0.vacated, isMask: $0.isMask)
+                }, order: state.order)
+            }
+            let current = try snapshot(state), undo = try self.undo.map(snapshot), redo = try self.redo.map(snapshot)
+            let archive = DocumentArchive(images: images, state: current, undo: undo, redo: redo, selectedPatchID: selectedPatchID)
+            let encoder = PropertyListEncoder(); encoder.outputFormat = .binary
+            return try encoder.encode(archive)
         }
-        func snapshot(_ state: State) throws -> DocumentArchive.Snapshot {
-            try .init(base: imageIndex(state.base), annotations: state.annotations, patches: state.patches.map {
-                try .init(id: $0.id, image: imageIndex($0.image), rect: $0.rect, vacated: $0.vacated, isMask: $0.isMask)
-            }, order: state.order)
-        }
-        let current = try snapshot(state), undo = try undoStack.map(snapshot), redo = try redoStack.map(snapshot)
-        let archive = DocumentArchive(images: images, state: current, undo: undo, redo: redo, selectedPatchID: selectedPatchID)
-        let encoder = PropertyListEncoder(); encoder.outputFormat = .binary
-        return try encoder.encode(archive)
     }
+
+    func archiveSource() -> ArchiveSource {
+        ArchiveSource(state: state, undo: undoStack, redo: redoStack, selectedPatchID: selectedPatchID)
+    }
+
+    func archive() throws -> Data { try archiveSource().encode() }
+
     static func restore(from data: Data) throws -> EditorDocument {
         let archive = try PropertyListDecoder().decode(DocumentArchive.self, from: data)
         guard archive.version == 1 else { throw CocoaError(.fileReadCorruptFile) }

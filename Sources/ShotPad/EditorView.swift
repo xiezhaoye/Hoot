@@ -334,8 +334,12 @@ struct EditorView: View {
         }
     }
     private func editFromBrowse(_ image: CGImage) {
-        guard let entry = model.history.add(image, format: settings.imageFormat, namePrefix: "图片") else { return }
-        model.entries = model.history.entries; model.open(entry); tab = .shots
+        guard model.persistCurrent() else { return }
+        do {
+            let entry = try model.history.addChecked(image, format: settings.imageFormat, namePrefix: "图片")
+            model.entries = model.history.entries
+            if model.open(entry, persistExisting: false) { tab = .shots }
+        } catch { model.status = "图片无法加入历史：\(error.localizedDescription)" }
     }
 }
 

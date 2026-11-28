@@ -208,3 +208,23 @@ public extension Annotation {
         return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
     }
 }
+
+public extension Tool {
+    var canPickAnnotation: Bool {
+        switch self {
+        case .hand, .select, .pen, .highlighter, .rect, .ellipse, .line, .arrow, .text, .number: return true
+        default: return false
+        }
+    }
+}
+
+public extension Annotation {
+    func matchesEditingTool(_ tool: Tool) -> Bool {
+        switch (kind, tool) {
+        case (_, .hand), (_, .select), (.pen, .pen), (.highlighter, .highlighter),
+             (.rect, .rect), (.ellipse, .ellipse), (.line, .line), (.arrow, .arrow),
+             (.text, .text), (.number, .number): return true
+        default: return false
+        }
+    }
+}

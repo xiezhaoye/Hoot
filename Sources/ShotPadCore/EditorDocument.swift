@@ -9,13 +9,14 @@ public final class EditorDocument {
         public var patches: [Patch] = []
         public var order: [UUID] = []
     }
-    public private(set) var state: State
+    public private(set) var state: State { didSet { composited = nil } }
+    private var composited: CGImage?
     public var selectedPatchID: UUID?
     public var patch: Patch? { state.patches.first { $0.id == selectedPatchID } }
     public var patches: [Patch] { state.patches }
     var undoStack: [State] = []
     var redoStack: [State] = []
-    public var hiddenAnnotationID: UUID?
+    public var hiddenAnnotationID: UUID? { didSet { if oldValue != hiddenAnnotationID { composited = nil } } }
     public init(image: CGImage) { state = State(base: image, annotations: []) }
     init(state: State, undo: [State], redo: [State]) { self.state = state; undoStack = undo; redoStack = redo }
     public var size: CGSize { CGSize(width: state.base.width, height: state.base.height) }
@@ -27,7 +28,15 @@ public final class EditorDocument {
     private var visibleAnnotations: [Annotation] { state.annotations.filter { $0.id != hiddenAnnotationID } }
     /// Current board extent, including editable objects.
     public func rendered() -> CGImage { composite() }
-    public func composite(includeEditing: Bool = false) -> CGImage { Renderer.render(base: state.base, annotations: includeEditing ? state.annotations : visibleAnnotations, patches: patches, order: state.order) }
+    public func composite(includeEditing: Bool = false) -> CGImage {
+        if includeEditing && hiddenAnnotationID != nil {
+            return Renderer.render(base: state.base, annotations: state.annotations, patches: patches, order: state.order)
+        }
+        if let composited { return composited }
+        let image = Renderer.render(base: state.base, annotations: visibleAnnotations, patches: patches, order: state.order)
+        composited = image
+        return image
+    }
     /// Exports the complete board, expanding white paper around outlying blocks.
     public func flattened() -> CGImage { flattenedState().base }
     public func copyRegion(_ rect: CGRect) -> CGImage? { composite().cropping(to: rect.integral.clamped(to: bounds)) }
@@ -36,6 +45,64 @@ public final class EditorDocument {
         let c = expandedContents(), extent = renderingExtent
         let image = c.annotations.isEmpty && c.blocks.isEmpty ? c.base : Renderer.render(base: c.base, annotations: c.annotations, patches: c.blocks, order: state.order)
         return ImageRegion.extract(image, rect: rect.offsetBy(dx: -extent.minX, dy: -extent.minY))
+    }
+
+    /// Imports the editable layers that fit inside the captured pixels, preserving their stacking order.
+    /// Layers below an effect or intersecting the crop boundary stay in the captured pixels.
+    public func captureBoard(region: CGRect, cornerRadius: CGFloat, boardSize: CGSize) -> EditorDocument? {
+        let region = region.integral.intersection(bounds)
+        guard !region.isEmpty else { return nil }
+        let radius = max(0, min(cornerRadius, min(region.width, region.height) / 2))
+        let clip = CGPath(roundedRect: region, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        func fits(_ rect: CGRect) -> Bool {
+            region.contains(rect) && (radius == 0 || [
+                CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)
+            ].allSatisfy { clip.contains($0) })
+        }
+        let annotations = Dictionary(uniqueKeysWithValues: state.annotations.map { ($0.id, $0) })
+        let blocks = Dictionary(uniqueKeysWithValues: patches.map { ($0.id, $0) })
+        let editableOrder = Array(state.order.reversed().prefix { id in
+            if let annotation = annotations[id], annotation.isEditable, let frame = annotation.bounds {
+                let margin: CGFloat
+                switch annotation.kind {
+                case .arrow: margin = max(12, annotation.lineWidth * 5)
+                default: margin = annotation.shadow ? 16 : 1
+                }
+                return fits(frame.insetBy(dx: -margin, dy: -margin))
+            }
+            if let block = blocks[id], !block.isMask {
+                return fits(block.rect) && block.vacated.map(fits) != false
+            }
+            return false
+        }.reversed())
+        guard !editableOrder.isEmpty else { return nil }
+
+        let editableIDs = Set(editableOrder)
+        let background = Renderer.render(base: state.base,
+            annotations: state.annotations.filter { !editableIDs.contains($0.id) },
+            patches: patches.filter { !editableIDs.contains($0.id) }, order: state.order)
+        guard let cropped = background.cropping(to: region),
+              let board = Board.blank(size: Board.size(for: region.size, default: boardSize)) else { return nil }
+
+        let origin = CGPoint(x: floor((CGFloat(board.width) - region.width) / 2),
+                             y: floor((CGFloat(board.height) - region.height) / 2))
+        let delta = CGSize(width: origin.x - region.minX, height: origin.y - region.minY)
+        let base = Renderer.render(base: board, annotations: [], patch: Patch(
+            image: CaptureGeometry.rounded(cropped, radius: radius), rect: CGRect(origin: origin, size: region.size)))
+        let importedAnnotations = state.annotations.filter { editableIDs.contains($0.id) }.map {
+            var annotation = $0
+            annotation.move(by: delta)
+            return annotation
+        }
+        let importedBlocks = patches.filter { editableIDs.contains($0.id) }.map {
+            var block = $0
+            block.rect = block.rect.offsetBy(dx: delta.width, dy: delta.height)
+            block.vacated = block.vacated?.offsetBy(dx: delta.width, dy: delta.height)
+            return block
+        }
+        return EditorDocument(state: State(base: base, annotations: importedAnnotations, patches: importedBlocks,
+                                           order: editableOrder), undo: [], redo: [])
     }
 
     public func contentBounds() -> CGRect {

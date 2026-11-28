@@ -48,6 +48,7 @@ final class EditorModel: ObservableObject {
     private let scratchID = UUID()
     var documentID: UUID { currentID ?? scratchID }
     private var draftTimer: Timer?
+    private var draftEncoding: Task<Data, Error>?
     var savedURL: URL?
     var restoredView: (zoom: Int, origin: CGPoint?)?
     @Published var aspectLocked = false
@@ -83,14 +84,41 @@ final class EditorModel: ObservableObject {
     func documentChanged() {
         revision += 1
         draftTimer?.invalidate()
+        draftEncoding?.cancel()
+        let scheduledRevision = revision
         draftTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                do { try DraftStore.save(self) } catch { self.status = "草稿保存失败：\(error.localizedDescription)" }
+            Task { @MainActor [weak self] in
+                guard let self, self.revision == scheduledRevision, self.draftTimer != nil else { return }
+                self.draftTimer = nil
+                let source = self.doc.archiveSource()
+                let documentID = self.documentID
+                let encoding = Task.detached(priority: .utility) {
+                    try Task.checkCancellation()
+                    return try source.encode()
+                }
+                self.draftEncoding = encoding
+                do {
+                    let archive = try await encoding.value
+                    guard !encoding.isCancelled, self.revision == scheduledRevision,
+                          self.documentID == documentID else { return }
+                    self.draftEncoding = nil
+                    try DraftStore.save(self, archive: archive)
+                } catch {
+                    guard !encoding.isCancelled, self.revision == scheduledRevision else { return }
+                    self.draftEncoding = nil
+                    self.status = "草稿保存失败：\(error.localizedDescription)"
+                }
             }
         }
     }
-    func checkpoint() throws { draftTimer?.invalidate(); try DraftStore.save(self) }
+
+    func checkpoint() throws {
+        draftTimer?.invalidate()
+        draftTimer = nil
+        draftEncoding?.cancel()
+        draftEncoding = nil
+        try DraftStore.save(self, archive: doc.archive())
+    }
 
     var hasPatch: Bool { revision >= 0 && doc.patch != nil }
 
@@ -168,36 +196,58 @@ final class EditorModel: ObservableObject {
     // MARK: History
 
     /// Writes the edited picture back to its history entry.
-    func persistCurrent() {
+    @discardableResult
+    func persistCurrent(saveDraft: Bool = true) -> Bool {
         canvas?.finishTextEditing()
-        if currentID == nil, doc.isModified, let entry = history.add(doc.flattened(), format: AppSettings.shared.imageFormat, namePrefix: "画板") { currentID = entry.id }
-        do { try checkpoint() } catch { status = "草稿保存失败：\(error.localizedDescription)" }
-        guard let id = currentID, doc.isModified else { return }
-        history.update(id, with: doc.flattened())
-        entries = history.entries
+        var persisted = true
+        do {
+            if doc.isModified {
+                let image = doc.flattened()
+                if let id = currentID, history.entries.contains(where: { $0.id == id }) {
+                    try history.updateChecked(id, with: image)
+                } else {
+                    currentID = try history.addChecked(image, format: AppSettings.shared.imageFormat, namePrefix: "画板").id
+                }
+                entries = history.entries
+            }
+        } catch {
+            persisted = false
+            status = "历史保存失败：\(error.localizedDescription)"
+        }
+        if saveDraft {
+            do { try checkpoint() } catch {
+                persisted = false
+                status = "草稿保存失败：\(error.localizedDescription)"
+            }
+        }
+        return persisted
     }
 
-    func open(_ entry: HistoryEntry) {
-        guard entry.id != currentID, let image = history.image(for: entry.id) else { return }
-        persistCurrent()
+    @discardableResult
+    func open(_ entry: HistoryEntry, persistExisting: Bool = true) -> Bool {
+        guard entry.id != currentID, let image = history.image(for: entry.id) else { return false }
+        if persistExisting, !persistCurrent() { return false }
         doc = DraftStore.load(entry.id) ?? EditorDocument(image: image)
         savedURL = nil
         currentID = entry.id
         canvas?.reload(resetScroll: true)
         status = "已打开历史截图"
+        return true
     }
 
     /// A new empty white board of the size set in the settings.
     func newBlank() {
-        guard let img = Board.blank(size: AppSettings.shared.boardSize),
-              let entry = history.add(img, format: AppSettings.shared.imageFormat, namePrefix: "画板") else { return }
-        entries = history.entries
-        open(entry)
-        status = "已新建空白画板"
+        guard let img = Board.blank(size: AppSettings.shared.boardSize), persistCurrent() else { return }
+        do {
+            let entry = try history.addChecked(img, format: AppSettings.shared.imageFormat, namePrefix: "画板")
+            entries = history.entries
+            if open(entry, persistExisting: false) { status = "已新建空白画板" }
+        } catch { status = "新建画板失败：\(error.localizedDescription)" }
     }
 
     func deleteEntry(_ entry: HistoryEntry) {
-        history.remove(entry.id)
+        do { try history.removeChecked(entry.id) }
+        catch { status = "删除历史失败：\(error.localizedDescription)"; return }
         DraftStore.removeDocument(entry.id)
         entries = history.entries
         if entry.id == currentID { currentID = nil }
@@ -211,8 +261,8 @@ final class EditorModel: ObservableObject {
     }
 
     /// Replaces the document shown in this (the only) editor window.
-    func load(doc newDoc: EditorDocument, entry: HistoryEntry?) {
-        persistCurrent()
+    func load(doc newDoc: EditorDocument, entry: HistoryEntry?, persistExisting: Bool = true) {
+        if persistExisting, !persistCurrent() { return }
         doc = newDoc
         savedURL = nil
         currentID = entry?.id
@@ -224,9 +274,9 @@ final class EditorModel: ObservableObject {
 
     func fixAll() {
         canvas?.finishTextEditing(); doc.flattenAll(); canvas?.reload(keepView: true)
-        persistCurrent()
+        let persisted = persistCurrent()
         canvas?.window?.makeFirstResponder(canvas)
-        status = "已固定全部，可用 ⌘Z 恢复编辑"
+        if persisted { status = "已固定全部，可用 ⌘Z 恢复编辑" }
     }
 
     func saveAs() {
@@ -243,7 +293,10 @@ final class EditorModel: ObservableObject {
         do {
             try data.write(to: url, options: .atomic)
             doc.flattenAll(); savedURL = url; canvas?.reload(keepView: true)
-            persistCurrent(); canvas?.window?.makeFirstResponder(canvas); status = "已保存 \(url.lastPathComponent)，⌘Z 可恢复对象编辑"
+            let persisted = persistCurrent()
+            canvas?.window?.makeFirstResponder(canvas)
+            if persisted { status = "已保存 \(url.lastPathComponent)，⌘Z 可恢复对象编辑" }
+            else { status = "已保存 \(url.lastPathComponent)。\(status)" }
         } catch { status = "保存失败：\(error.localizedDescription)" }
     }
 

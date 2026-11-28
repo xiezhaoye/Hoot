@@ -5,6 +5,61 @@ import ShotPadCore
 
 @MainActor
 final class CapturePreviewTests: XCTestCase {
+    func testReturnCopiesSelectedCaptureOnceWhenAutomaticCopyIsOn() async throws {
+        let clipboard = ClipboardSnapshot(); defer { clipboard.restore() }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let overlay = CaptureOverlay()
+        defer { overlay.end() }
+        var selected: CaptureResult?
+        overlay.begin(shots: [ScreenShot(screen: screen, image: previewImage(width: Int(screen.frame.width * screen.backingScaleFactor),
+                                                                              height: Int(screen.frame.height * screen.backingScaleFactor)))],
+                      windows: [], onSelect: { selected = $0 }, onClear: {}, completion: {})
+        let window = try XCTUnwrap(NSApp.windows.first { $0.isVisible && $0.title == "Hoot 截图" })
+        let view = try XCTUnwrap(window.contentView as? OverlayView)
+        func mouse(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(CGPoint(x: x, y: y), to: nil),
+                            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                            eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        view.mouseDown(with: try mouse(.leftMouseDown, x: 80, y: 80))
+        view.mouseDragged(with: try mouse(.leftMouseDragged, x: 250, y: 200))
+        view.mouseUp(with: try mouse(.leftMouseUp, x: 250, y: 200))
+        let image = try XCTUnwrap(selected?.image)
+        var copied = 0
+        overlay.onConfirm = {
+            AppDelegate.CaptureAction.copy.finish(automaticCopy: true, automaticEditor: false, dismiss: overlay.end,
+                                                  copy: { copied += 1; Clipboard.write(image) },
+                                                  openEditor: { _ in XCTFail("Copy should not open the editor") })
+        }
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                   charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        XCTAssertNil(overlay.handleCaptureKey(enter, onClear: {}))
+        XCTAssertEqual(copied, 1)
+        XCTAssertFalse(overlay.isActive)
+        XCTAssertEqual(Clipboard.readImage()?.width, image.width)
+    }
+
+    func testFailedCaptureOCRPreservesClipboardWithAutomaticCopyOn() async throws {
+        let clipboard = ClipboardSnapshot(); defer { clipboard.restore() }
+        let board = NSPasteboard.general
+        board.clearContents(); board.setString("原来的内容", forType: .string)
+        let oldChangeCount = board.changeCount
+        let image = previewImage(width: 20, height: 20)
+        AppDelegate.CaptureAction.text.finish(automaticCopy: true, automaticEditor: false, dismiss: {},
+                                              copy: { Clipboard.write(image) }, openEditor: { _ in })
+        do {
+            _ = try await AppDelegate.copyRecognizedText(image) { _ in throw CocoaError(.fileReadUnknown) }
+            XCTFail("Expected OCR to fail")
+        } catch {}
+        XCTAssertEqual(board.changeCount, oldChangeCount)
+        XCTAssertEqual(board.string(forType: .string), "原来的内容")
+        let count = try await AppDelegate.copyRecognizedText(image) { _ in "新文本" }
+        XCTAssertEqual(count, 3)
+        XCTAssertEqual(board.string(forType: .string), "新文本")
+    }
+
     func testSharedResultRemainsSelectedAndCopyKeepsAllPixels() async throws {
         let clipboard = ClipboardSnapshot(); defer { clipboard.restore() }
         let fixture = try PreviewFixture(); defer { fixture.close() }
@@ -224,6 +279,11 @@ final class CapturePreviewTests: XCTestCase {
         XCTAssertEqual(fixture.view.annotatedImage?.width, 1080)
         XCTAssertEqual(Clipboard.readImage()?.height, 2400)
         XCTAssertTrue(panel.isVisible)
+        fixture.tools.pick(.rect)
+        fixture.dragPixels(from: CGPoint(x: 120, y: 1000), to: CGPoint(x: 400, y: 1400))
+        XCTAssertEqual(fixture.view.doc?.state.annotations.count, 1)
+        fixture.tools.undo()
+        XCTAssertEqual(fixture.view.doc?.state.annotations.count, 0)
     }
 
     private func previewImage(width: Int, height: Int) -> CGImage {

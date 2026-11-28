@@ -20,8 +20,8 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     let model: EditorModel
     var onClose: ((EditorWindowController) -> Void)?
 
-    init(image shot: CGImage, history: HistoryStore, entry: HistoryEntry?, board: Bool = false) {
-        let doc = Self.makeDocument(shot: shot, entry: entry, board: board)
+    init(image shot: CGImage, history: HistoryStore, entry: HistoryEntry?, board: Bool = false, document: EditorDocument? = nil) {
+        let doc = document ?? Self.makeDocument(shot: shot, entry: entry, board: board)
         let image = doc.state.base
         model = EditorModel(image: image, history: history, entry: entry)
         model.doc = doc
@@ -65,8 +65,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if (NSApp.delegate as? AppDelegate)?.isTerminating == true { return }
-        model.persistCurrent()
-        DraftStore.close(model.sessionID)
+        if model.persistCurrent() { DraftStore.close(model.sessionID) }
         onClose?(self)
     }
 }
@@ -78,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var capturePending = false
     private var captureItem: NSMenuItem?
     private var saveItem: NSMenuItem?
-    private var pendingEdit: (() -> Void)?
+    private var pendingConfirm: (() -> Void)?
 
     func updateSaveShortcut() {
         guard let item = saveItem else { return }
@@ -105,8 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Hoot")
         statusItem.menu = makeMenu()
         PinWindow.onEdit = { [weak self] image in
-            guard let self, let entry = self.saveToHistory(CaptureResult(image: image, screenRect: .zero)) else { return }
-            self.openEditor(image: image, entry: entry, board: true)
+            guard let self else { return }
+            self.openCapturedImage(image, board: true)
         }
         registerCaptureHotKey()
         HotKey.register(keyCode: 35, modifiers: 4096 | 2048, id: 2) { [weak self] in self?.pinClipboard() } // ⌃⌥P
@@ -124,9 +123,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let entry = history.entries.first { $0.id == session.historyID }
             // Only one main window: further unsaved edits go straight into the history.
             if !editors.isEmpty {
-                if let id = session.historyID, entry != nil { history.update(id, with: doc.flattened()) }
-                else { history.add(doc.flattened(), format: AppSettings.shared.imageFormat, namePrefix: "画板") }
-                DraftStore.close(session.id); continue
+                do {
+                    if let id = session.historyID, entry != nil { try history.updateChecked(id, with: doc.flattened()) }
+                    else { try history.addChecked(doc.flattened(), format: AppSettings.shared.imageFormat, namePrefix: "画板") }
+                    DraftStore.close(session.id)
+                } catch {
+                    editors.first?.model.status = "恢复的草稿未能写入历史：\(error.localizedDescription)"
+                }
+                continue
             }
             let controller = openEditor(image: doc.state.base, entry: entry)
             controller.model.doc = doc
@@ -149,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func checkpointEditors() throws {
         for editor in editors {
             editor.model.canvas?.finishTextEditing()
-            editor.model.persistCurrent()
+            editor.model.persistCurrent(saveDraft: false)
             try editor.model.checkpoint()
         }
     }
@@ -268,9 +272,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func pinAction() { pinClipboard() }
 
     @objc private func setLimit(_ sender: NSMenuItem) {
-        Settings.historyLimit = sender.tag
-        history.limit = sender.tag
-        statusItem.menu = makeMenu()
+        do {
+            try history.setLimit(sender.tag)
+            Settings.historyLimit = sender.tag
+            historyChanged()
+            statusItem.menu = makeMenu()
+        } catch { NSAlert(error: error).runModal() }
     }
 
     @objc private func openLatest() {
@@ -286,20 +293,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editors.forEach { $0.model.entries = history.entries }
     }
 
-    /// Ends the capture overlay. A shot only enters the history when it goes to the editor; copying, pinning,
-    /// text extraction and translation leave no file behind (unless the main window is set to open after every capture).
-    private func finishCapture(_ result: CaptureResult, copyingImage: Bool = true) {
-        CaptureOverlay.shared.end()
-        QuickBar.dismiss()
-        if copyingImage && AppSettings.shared.copyAfterCapture { Clipboard.write(result.image) }
-        if AppSettings.shared.openMainAfterCapture, let entry = saveToHistory(result) { openEditor(image: result.image, entry: entry) }
+    enum CaptureAction {
+        case copy, text, link, translate, pin, edit
+
+        func copiesImage(automatically: Bool) -> Bool {
+            switch self {
+            case .copy: return true
+            case .text: return false
+            default: return automatically
+            }
+        }
+
+        func finish(automaticCopy: Bool, automaticEditor: Bool, dismiss: () -> Void,
+                    copy: () -> Void, openEditor: (_ useBoard: Bool) -> Void) {
+            dismiss()
+            if copiesImage(automatically: automaticCopy) { copy() }
+            if self == .edit || automaticEditor { openEditor(self == .edit) }
+        }
     }
 
-    /// Files the shot in the history (the "编辑" path: edit button or Return).
-    private func saveToHistory(_ result: CaptureResult) -> HistoryEntry? {
-        let entry = history.add(result.image, format: AppSettings.shared.imageFormat)
-        historyChanged()
-        return entry
+    private func finishCapture(_ result: CaptureResult, action: CaptureAction, document: EditorDocument? = nil) {
+        action.finish(automaticCopy: AppSettings.shared.copyAfterCapture,
+                      automaticEditor: AppSettings.shared.openMainAfterCapture, dismiss: {
+            CaptureOverlay.shared.end()
+            QuickBar.dismiss()
+        }, copy: {
+            Clipboard.write(result.image)
+        }, openEditor: { board in
+            openCapturedImage(result.image, board: board, document: document)
+        })
+    }
+
+    static func copyRecognizedText(_ image: CGImage,
+                                   recognize: (CGImage) async throws -> String = TextTools.extractText) async throws -> Int {
+        let text = try await recognize(image)
+        guard !text.isEmpty else { return 0 }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        return text.count
+    }
+
+    private func openCapturedImage(_ image: CGImage, board: Bool, document: EditorDocument? = nil) {
+        // Save the previous document before a new history entry can prune its image.
+        if let existing = editors.first, !existing.model.persistCurrent() {
+            existing.show()
+            return
+        }
+        do {
+            let entry = try history.addChecked(image, format: AppSettings.shared.imageFormat)
+            historyChanged()
+            openEditor(image: image, entry: entry, board: board, document: document, persistExisting: false)
+        } catch {
+            let controller = openEditor(image: image, entry: nil, board: board, document: document, persistExisting: false)
+            controller.model.status = "截图已打开，历史保存失败：\(error.localizedDescription)"
+        }
     }
 
     private func showQuickBar(for result: CaptureResult) {
@@ -308,27 +355,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let current = { CaptureResult(image: CaptureOverlay.shared.annotatedImage() ?? image, screenRect: CaptureOverlay.shared.selectedScreenRect ?? result.screenRect) }
         let edit = { [weak self] in
             let shot = current()
-            guard let self else { return }
-            CaptureOverlay.shared.end(); QuickBar.dismiss()
-            if AppSettings.shared.copyAfterCapture { Clipboard.write(shot.image) }
-            guard let entry = self.saveToHistory(shot) else { return }
-            self.openEditor(image: shot.image, entry: entry, board: true)
+            let document = CaptureOverlay.shared.documentForEditor(boardSize: AppSettings.shared.boardSize)
+            self?.finishCapture(shot, action: .edit, document: document)
         }
-        pendingEdit = edit
+        let copy: () -> Void = { [weak self] in self?.finishCapture(current(), action: .copy) }
+        pendingConfirm = copy
         let actions = QuickActions(
             copyText: { [weak self] report in
                 let shot = current()
-                // 不要把图片写进剪贴板：用户点的是「文字」，要的是文字。
-                // 以前这里会把截图写进去，一旦识别失败，剪贴板里就留着截图，
-                // 用户粘贴出来是图而不是文字（看起来像「识别成功但是 paste 错了」）。
-                self?.finishCapture(shot, copyingImage: false)
+                self?.finishCapture(shot, action: .text)
                 Task { @MainActor in
                     do {
-                        let text = try await TextTools.extractText(shot.image)
-                        if text.isEmpty { report("没有识别到文字"); return }
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        report("已复制 \(text.count) 字")
+                        let count = try await Self.copyRecognizedText(shot.image)
+                        report(count == 0 ? "没有识别到文字" : "已复制 \(count) 字")
                     } catch {
                         report("识别失败")
                         // 快捷条点完就消失，只剩一声提示音。失败时必须把原因显式说出来，
@@ -343,7 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             openURL: { [weak self] report in
                 let shot = current()
-                self?.finishCapture(shot)
+                self?.finishCapture(shot, action: .link)
                 Task { @MainActor in
                     if let url = await TextTools.findURL(shot.image) { NSWorkspace.shared.open(url); report("已打开") }
                     else { report("没有发现网址"); NSSound.beep() }
@@ -351,19 +390,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             translate: { [weak self] in
                 let shot = current()
-                self?.finishCapture(shot)
+                self?.finishCapture(shot, action: .translate)
                 TextTools.showTranslation(shot.image, toChinese: nil) { _ in }
             },
             edit: edit,
-            copyImage: { [weak self] in let shot = current(); self?.finishCapture(shot); Clipboard.write(shot.image) },
+            copyImage: copy,
             shareImage: {
                 let shot = current()
-                if CaptureOverlay.shared.isShowingSharedResult {
-                    Clipboard.write(shot.image); return true
-                }
-                guard let rendered = ImageExportTemplateStore.shared.renderDefault(shot.image),
-                      CaptureOverlay.shared.showSharedResult(rendered) else { return false }
-                Clipboard.write(rendered); return true
+                return CaptureImageSharing.copy(shot.image, alreadyPresented: CaptureOverlay.shared.isShowingSharedResult,
+                                                present: CaptureOverlay.shared.showSharedResult)
             },
             shareForPhone: { progress in
                 let shot = current()
@@ -373,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard CaptureOverlay.shared.showSharedResult(output.image) else { throw CancellationError() }
                 Clipboard.writePNG(output.png)
             },
-            pin: { [weak self] in let shot = current(); self?.finishCapture(shot); PinWindow.show(shot.image) },
+            pin: { [weak self] in let shot = current(); self?.finishCapture(shot, action: .pin); PinWindow.show(shot.image) },
             close: { CaptureOverlay.shared.end() }, dismissAfterShare: false)
         QuickBar.show(near: result.screenRect, actions: actions, tools: CaptureOverlay.shared.tools)
     }
@@ -400,11 +435,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let windows = ScreenCapture.windows()
                 let ownRegions = AppSettings.shared.smartCapture ? CaptureRegionResolver.ownRegions() : []
                 let shots = try await ScreenCapture.captureAll()
-                CaptureOverlay.shared.onConfirm = { [weak self] in self?.pendingEdit?() }
+                CaptureOverlay.shared.onConfirm = { [weak self] in self?.pendingConfirm?() }
                 CaptureOverlay.shared.begin(shots: shots, windows: windows, ownRegions: ownRegions,
                                             onSelect: { [weak self] result in self?.showQuickBar(for: result) },
-                                            onClear: { [weak self] in QuickBar.dismiss(); self?.pendingEdit = nil },
-                                            completion: { [weak self] in QuickBar.dismiss(); self?.pendingEdit = nil })
+                                            onClear: { [weak self] in QuickBar.dismiss(); self?.pendingConfirm = nil },
+                                            completion: { [weak self] in QuickBar.dismiss(); self?.pendingConfirm = nil })
             } catch {
                 NSAlert(error: error).runModal()
             }
@@ -412,14 +447,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
-    private func openEditor(image: CGImage, entry: HistoryEntry?, board: Bool = false) -> EditorWindowController {
+    private func openEditor(image: CGImage, entry: HistoryEntry?, board: Bool = false,
+                            document: EditorDocument? = nil, persistExisting: Bool = true) -> EditorWindowController {
         if let existing = editors.first {
-            existing.model.load(doc: EditorWindowController.makeDocument(shot: image, entry: entry, board: board), entry: entry)
+            existing.model.load(doc: document ?? EditorWindowController.makeDocument(shot: image, entry: entry, board: board),
+                                entry: entry, persistExisting: persistExisting)
             existing.show()
             refreshPolicy()
             return existing
         }
-        let controller = EditorWindowController(image: image, history: history, entry: entry, board: board)
+        let controller = EditorWindowController(image: image, history: history, entry: entry, board: board, document: document)
         controller.onClose = { [weak self] c in self?.editors.removeAll { $0 === c }; self?.historyChanged(); self?.refreshPolicy() }
         editors.append(controller)
         refreshPolicy()

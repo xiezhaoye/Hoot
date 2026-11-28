@@ -13,7 +13,6 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     weak var model: EditorModel?
     private(set) var zoom: CGFloat = 0.5
-    private var cache: CGImage?
     private var panOrigin: (mouse: CGPoint, scroll: CGPoint)?
 
     // interaction state
@@ -23,7 +22,6 @@ final class CanvasView: NSView, NSTextViewDelegate {
     private var selection: CGRect? { didSet { model?.documentChanged() } }
     private var cropRect: CGRect? { didSet { model?.documentChanged() } }
     private var cropContentBounds: CGRect?
-    private enum PatchDrag { case move(grab: CGPoint, origin: CGRect), resize(Handle, CGRect) }
     private var patchDrag: PatchDrag?
     private var patchDragRecorded = false
     private var selectionDrag: PatchDrag?
@@ -47,13 +45,6 @@ final class CanvasView: NSView, NSTextViewDelegate {
             model?.documentChanged()
         }
     }
-    private struct AnnotationDrag {
-        var handle: AnnotationHandle?
-        var original: Annotation
-        var grab: CGPoint
-        var moved = false
-        var recorded = false
-    }
     private var annDrag: AnnotationDrag?
     private var styleRecordedID: UUID?
     var suppressStyle = false
@@ -70,18 +61,9 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     var doc: EditorDocument? { model?.doc }
 
-    /// Which annotation kind each drawing tool can pick up again.
-    private func matches(_ a: Annotation, _ tool: Tool) -> Bool {
-        switch (a.kind, tool) {
-        case (.pen, .pen), (.highlighter, .highlighter), (_, .hand), (_, .select): return true
-        case (.rect, .rect), (.ellipse, .ellipse), (.line, .line), (.arrow, .arrow), (.text, .text), (.number, .number): return true
-        default: return false
-        }
-    }
-
     /// The selected annotation, only while the matching tool is active.
     var selectedAnnotation: Annotation? {
-        guard let id = selectedID, let tool = model?.tool, let a = doc?.annotation(id), matches(a, tool) else { return nil }
+        guard let id = selectedID, let tool = model?.tool, let a = doc?.annotation(id), a.matchesEditingTool(tool) else { return nil }
         return a
     }
 
@@ -188,7 +170,6 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     func refresh() {
         guard let doc else { return }
-        cache = doc.composite()
         let size = CGSize(width: doc.size.width * zoom + inset * 2, height: doc.size.height * zoom + inset * 2)
         if frame.size != size { frame.size = size }
         window?.invalidateCursorRects(for: self)
@@ -222,15 +203,14 @@ final class CanvasView: NSView, NSTextViewDelegate {
         Self.surround.setFill()
         dirtyRect.fill()
         let imageRect = viewRect(doc.bounds)
-        if let cache {
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: NSColor.black.withAlphaComponent(0.16).cgColor)
-            NSColor.white.setFill()
-            imageRect.fill()      // white under the picture, so transparent pixels read as white paper
-            ctx.interpolationQuality = zoom < 1 ? .high : .none
-            Renderer.drawImage(ctx, cache, in: imageRect)
-            ctx.restoreGState()
-        }
+        let cache = doc.composite()
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: NSColor.black.withAlphaComponent(0.16).cgColor)
+        NSColor.white.setFill()
+        imageRect.fill()
+        ctx.interpolationQuality = zoom < 1 ? .high : .none
+        Renderer.drawImage(ctx, cache, in: imageRect)
+        ctx.restoreGState()
         for patch in doc.patches {
             ctx.saveGState()
             // Interior is already composited in object order; paint only overflow here.
@@ -267,16 +247,10 @@ final class CanvasView: NSView, NSTextViewDelegate {
             ctx.saveGState()
             ctx.translateBy(x: inset, y: inset)
             ctx.scaleBy(x: zoom, y: zoom)
-            switch tool {
-            case .pen: Renderer.draw(m.applyAppearance(to: Annotation(.pen(draftPoints), color: m.color.rgba, lineWidth: m.lineWidth)), in: ctx)
-            case .highlighter: Renderer.draw(m.applyAppearance(to: Annotation(.highlighter(draftPoints), color: m.color.rgba, lineWidth: m.lineWidth)), in: ctx)
-            case .rect, .ellipse, .line, .arrow:
-                if let s = dragStart, let e = draftPoints.last {
-                    let kind: Annotation.Kind = tool == .rect ? .rect(.spanning(s, e)) : tool == .ellipse ? .ellipse(.spanning(s, e))
-                        : tool == .line ? .line(s, e) : .arrow(s, e)
-                    Renderer.draw(m.applyAppearance(to: Annotation(kind, color: m.color.rgba, lineWidth: m.lineWidth)), in: ctx)
-                }
-            default: break
+            if let start = dragStart, let end = draftPoints.last,
+               let kind = DrawingGeometry.stroke(for: tool, from: start, to: end, points: draftPoints) {
+                let annotation = Annotation(kind, color: m.color.rgba, lineWidth: m.lineWidth)
+                Renderer.draw(m.applyAppearance(to: annotation), in: ctx)
             }
             ctx.restoreGState()
         }
@@ -290,7 +264,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
             path.move(to: CGPoint(x: h.x, y: visibleRect.minY)); path.line(to: CGPoint(x: h.x, y: visibleRect.maxY))
             path.stroke()
         }
-        if let tool = model?.tool, tool == .select || tool == .crop, let h = hoverPoint, let cache {
+        if let tool = model?.tool, tool == .select || tool == .crop, let h = hoverPoint {
             let px = imagePoint(viewPoint: h)
             var info = "\(Int(px.x)), \(Int(px.y))"
             if let r = tool == .select ? selection : cropRect { info += "   \(Int(r.width))×\(Int(r.height))" }
@@ -435,9 +409,12 @@ final class CanvasView: NSView, NSTextViewDelegate {
             dragStart = p; needsDisplay = true
             return
         }
-        // Leaving an annotation fixes it; floating blocks keep their existing selection behavior.
-        if selectedAnnotation != nil || (!doc.patches.isEmpty && doc.patch(at: p, slop: 7 / zoom) == nil &&
-           !(model.tool == .select && selection.map { selectionHandle(at: p, in: $0) != nil || $0.contains(p) } == true)) {
+        // Clicking an imported annotation can pick it up while other imported blocks are still unselected.
+        let leavingBlocks = !doc.patches.isEmpty && doc.patch(at: p, slop: 7 / zoom) == nil &&
+            !(model.tool == .select && selection.map { selectionHandle(at: p, in: $0) != nil || $0.contains(p) } == true) &&
+            (doc.selectedPatchID != nil || !model.tool.canPickAnnotation ||
+             doc.annotation(at: p, slop: 6 / zoom, matching: { $0.matchesEditingTool(model.tool) }) == nil)
+        if selectedAnnotation != nil || leavingBlocks {
             let before = doc.size
             model.autoFixObjects()
             if doc.size != before { return }       // the board grew around an outlying block: the click point is stale
@@ -466,9 +443,9 @@ final class CanvasView: NSView, NSTextViewDelegate {
             dragStart = p; model.documentChanged(); needsDisplay = true; return
         }
         doc.selectedPatchID = nil
-        if matchesDrawingTool(model.tool) || model.tool == .hand || model.tool == .select {
+        if model.tool.canPickAnnotation {
             let slop = 6 / zoom
-            if let a = doc.annotation(at: p, slop: slop, matching: { self.matches($0, model.tool) }) {
+            if let a = doc.annotation(at: p, slop: slop, matching: { $0.matchesEditingTool(model.tool) }) {
                 if event.clickCount >= 2, case .text = a.kind { selectedID = a.id; beginText(at: .zero, existing: a); return }
                 selectedID = a.id
                 loadStyle(from: a)
@@ -496,16 +473,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     /// Shift: square / circle for rectangles and ellipses, horizontal / vertical / 45° for lines and arrows.
     private func shiftConstrained(from s: CGPoint, to p: CGPoint, shift: Bool, tool: Tool) -> CGPoint {
-        guard shift else { return p }
-        switch tool {
-        case .rect, .ellipse: return DrawingGeometry.squareEndpoint(from: s, to: p)
-        case .line, .arrow: return DrawingGeometry.snappedEndpoint(from: s, to: p)
-        default: return p
-        }
-    }
-
-    private func matchesDrawingTool(_ t: Tool) -> Bool {
-        t == .pen || t == .highlighter || t == .rect || t == .ellipse || t == .line || t == .arrow || t == .text || t == .number
+        DrawingGeometry.constrainedEndpoint(for: tool, from: s, to: p, shift: shift)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -523,20 +491,12 @@ final class CanvasView: NSView, NSTextViewDelegate {
             case .move(let grab, let origin):
                 editRect = origin.offsetBy(dx: (p.x - grab.x).rounded(), dy: (p.y - grab.y).rounded())
             case .resize(let h, let original, let font, let width):
-                if h == .left || h == .right {
-                    let outer = h == .left ? original.maxX - p.x : p.x - original.minX
-                    editManualWidth = max(40, outer - 2 * textPad)
-                    layoutTextBox()
-                    if h == .left { editRect.origin.x = original.maxX - editRect.width }
-                } else {
-                    let anchor = CGPoint(x: h.movesLeft ? original.maxX : original.minX, y: h.movesTop ? original.maxY : original.minY)
-                    let dx = (p.x - anchor.x) * (h.movesLeft ? -1 : 1)
-                    let dy = (p.y - anchor.y) * (h.movesTop ? -1 : 1)
-                    let ratio = max(0.1, (dx * original.width + dy * original.height) / max(1, original.width * original.width + original.height * original.height))
-                    editFont = max(8, min(1000, font * ratio))
-                    editManualWidth = width.map { $0 * editFont / font }
-                    layoutTextBox()
-                    editRect.origin = CGPoint(x: h.movesLeft ? anchor.x - editRect.width : anchor.x, y: h.movesTop ? anchor.y - editRect.height : anchor.y)
+                let resize = TextBoxResize(handle: h, original: original, font: font, width: width,
+                                           point: p, minimumWidth: 40, padding: textPad)
+                editFont = resize.fontSize; editManualWidth = resize.fixedWidth
+                layoutTextBox()
+                editRect.origin = resize.origin(for: editRect.size)
+                if resize.changesFont {
                     let previous = suppressStyle; suppressStyle = true; model.fontSize = editFont; suppressStyle = previous
                     model.rememberStyle(for: .text)
                 }
@@ -553,18 +513,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
             needsDisplay = true; return
         }
         if var drag = annDrag {
-            if !drag.moved && hypot(p.x - drag.grab.x, p.y - drag.grab.y) < 3 / zoom { return }
-            drag.moved = true
+            guard let updated = drag.update(in: doc, to: p, pixelsPerPoint: 1 / zoom) else { return }
             if drag.handle == nil { NSCursor.closedHand.set() }
-            var updated: Annotation
-            if let h = drag.handle {
-                updated = drag.original.dragged(h, to: p)
-            } else {
-                updated = drag.original
-                updated.move(by: CGSize(width: (p.x - drag.grab.x).rounded(), height: (p.y - drag.grab.y).rounded()))
-            }
-            doc.replaceAnnotation(updated, record: !drag.recorded)
-            drag.recorded = true
             annDrag = drag
             rememberNumber(updated)
             if case .text(_, _, let font) = updated.kind {
@@ -593,12 +543,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
         }
         if let drag = patchDrag {
             if !patchDragRecorded { doc.record(); patchDragRecorded = true }
-            switch drag {
-            case .move(let grab, let origin):
-                doc.setPatchRect(origin.offsetBy(dx: (p.x - grab.x).rounded(), dy: (p.y - grab.y).rounded()), record: false)
-            case .resize(let h, let original):
-                doc.setPatchRect(Patch.resized(original, handle: h, to: CGPoint(x: p.x.rounded(), y: p.y.rounded())), record: false)
-            }
+            drag.apply(to: doc, at: p, record: false)
             refresh()
             return
         }
@@ -638,12 +583,11 @@ final class CanvasView: NSView, NSTextViewDelegate {
         switch model.tool {
         case .select: if !big { selection = nil } else { selection = r.integral }
         case .crop: if !big { cropRect = nil } else { cropRect = r.integral }
-        case .rect where big: addAndSelect(Annotation(.rect(.spanning(s, e)), color: color, lineWidth: w))
-        case .ellipse where big: addAndSelect(Annotation(.ellipse(.spanning(s, e)), color: color, lineWidth: w))
-        case .line where big: addAndSelect(Annotation(.line(s, e), color: color, lineWidth: w))
-        case .arrow where big: addAndSelect(Annotation(.arrow(s, e), color: color, lineWidth: w))
-        case .pen: addAndSelect(Annotation(.pen(draftPoints + [e]), color: color, lineWidth: w))
-        case .highlighter: addAndSelect(Annotation(.highlighter(draftPoints + [e]), color: color, lineWidth: w))
+        case .rect, .ellipse, .line, .arrow, .pen, .highlighter:
+            let freehand = model.tool == .pen || model.tool == .highlighter
+            if big || freehand, let kind = DrawingGeometry.stroke(for: model.tool, from: s, to: e, points: draftPoints + [e]) {
+                addAndSelect(Annotation(kind, color: color, lineWidth: w))
+            }
         case .mosaic where big: doc.add(Annotation(.mosaic(r, block: max(6, Int(w) * 3)))); refresh()
         case .blur where big: doc.add(Annotation(.blur(r, radius: max(4, Double(w) * 3)))); refresh()
         default: break
@@ -671,16 +615,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
         editManualWidth = a.textFixedWidth ?? a.boxWidth; editWrapWidth = a.boxWidth
         doc.hiddenAnnotationID = a.id
         editRect = CGRect(x: origin.x - textPad, y: origin.y - textPad, width: a.bounds!.width + 2 * textPad, height: a.bounds!.height + 2 * textPad)
-        let field = NSTextView(frame: .zero)
-        field.isRichText = false; field.importsGraphics = false; field.allowsUndo = true
-        field.drawsBackground = true; field.backgroundColor = NSColor.white.withAlphaComponent(0.85)
-        field.textContainerInset = .zero
-        field.textContainer?.lineFragmentPadding = 0
-        field.textContainer?.widthTracksTextView = false
-        field.textContainer?.containerSize = NSSize(width: 10_000_000, height: 10_000_000)
-        field.isHorizontallyResizable = false; field.isVerticallyResizable = false
-        field.string = text; field.delegate = self
-        field.textColor = a.color.nsColor; field.alphaValue = a.opacity
+        let field = TextBoxLayout.field(text: text, color: a.color.nsColor, delegate: self)
+        field.alphaValue = a.opacity
         addSubview(field); textField = field; syncEditField(); refresh()
         window?.makeFirstResponder(field)
     }
@@ -700,8 +636,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     /// Keep the document current even while its native text editor owns focus.
     private func syncLiveText() {
         guard let field = textField, var a = editingText, let doc else { return }
-        a.kind = .text(field.string, origin: CGPoint(x: editRect.minX + textPad, y: editRect.minY + textPad), fontSize: editFont)
-        a.boxWidth = editWrapWidth; a.textFixedWidth = editManualWidth; a.textAreaWidth = max(40, editRect.width - 2 * textPad)
+        a.updateText(field.string, rect: editRect, fontSize: editFont, wrap: editWrapWidth,
+                     fixedWidth: editManualWidth, minimumWidth: 40, padding: textPad)
         editingText = a; doc.replaceAnnotation(a, record: false); model?.documentChanged()
     }
 
@@ -726,18 +662,10 @@ final class CanvasView: NSView, NSTextViewDelegate {
     /// while it fits and squeezes it into several lines once it does not.
     private func layoutTextBox() {
         guard let field = textField else { return }
-        let name = editingText?.fontName
-        let natural = Renderer.textSize(field.string, fontSize: editFont, fontName: name).width + 16
-        var inner = max(40, natural)
-        var wrap: CGFloat?
-        if let manual = editManualWidth {
-            inner = manual
-            if natural > manual { wrap = manual }
-        }
-        let height = wrap.map { Renderer.textSize(field.string, fontSize: editFont, width: $0, fontName: name).height }
-            ?? Renderer.textSize(field.string, fontSize: editFont, fontName: name).height
-        editWrapWidth = wrap
-        editRect.size = CGSize(width: inner + 2 * textPad, height: max(editFont * 1.25, height) + 2 * textPad)
+        let layout = TextBoxLayout(text: field.string, fontName: editingText?.fontName, fontSize: editFont,
+                                   fixedWidth: editManualWidth, minimumWidth: 40, tail: 16, padding: textPad)
+        editWrapWidth = layout.wrapWidth
+        editRect.size = layout.size
     }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -833,23 +761,24 @@ final class CanvasView: NSView, NSTextViewDelegate {
         Clipboard.write(doc.composite(includeEditing: true))
         reload(keepView: true)
         cropContentBounds = doc.contentBounds(); cropRect = doc.bounds
-        model?.persistCurrent()
-        model?.status = "已裁剪并复制 \(Int(doc.size.width))×\(Int(doc.size.height))"
+        if let model, model.persistCurrent() {
+            model.status = "已裁剪并复制 \(Int(doc.size.width))×\(Int(doc.size.height))"
+        }
     }
 
     func copySelection() {
         guard let doc else { return }
-        if let s = activeSelectionRect, let img = doc.image(in: s) { Clipboard.write(img); model?.status = "已复制\(model?.tool == .crop ? "裁剪区域" : "选区") \(img.width)×\(img.height)"; return }
-        if let patch = doc.patch { Clipboard.write(patch.rasterized()); model?.status = "已复制区块"; return }
+        if let s = activeSelectionRect, let img = SelectionImage.region(s).copy(from: doc, extendingBoard: true) { Clipboard.write(img); model?.status = "已复制\(model?.tool == .crop ? "裁剪区域" : "选区") \(img.width)×\(img.height)"; return }
+        if let image = SelectionImage.patch.copy(from: doc) { Clipboard.write(image); model?.status = "已复制区块"; return }
         Clipboard.write(doc.flattened()); model?.status = "已复制整张图片"
     }
 
     func cutSelection() {
         guard let doc else { return }
-        if let patch = doc.patch {
-            Clipboard.write(patch.rasterized()); doc.deletePatch(); refresh(); model?.status = "已剪切浮动块"
-        } else if let s = selection, let img = doc.copyRegion(s) {
-            Clipboard.write(img); doc.erase(s); selection = nil; refresh(); model?.status = "已剪切选区 \(img.width)×\(img.height)，可粘贴到本图或其他历史截图"
+        if let image = SelectionImage.patch.cut(from: doc) {
+            Clipboard.write(image); refresh(); model?.status = "已剪切浮动块"
+        } else if let s = selection, let img = SelectionImage.region(s).cut(from: doc) {
+            Clipboard.write(img); selection = nil; refresh(); model?.status = "已剪切选区 \(img.width)×\(img.height)，可粘贴到本图或其他历史截图"
         } else { NSSound.beep() }
     }
 

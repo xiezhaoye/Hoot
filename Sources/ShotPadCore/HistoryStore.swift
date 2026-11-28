@@ -34,18 +34,27 @@ public struct HistoryEntry: Codable, Identifiable, Equatable {
 /// Keeps the most recent screenshots as PNG files plus a small JSON index.
 public final class HistoryStore {
     public private(set) var entries: [HistoryEntry] = []   // newest first
-    public var limit: Int { didSet { prune() } }
+    private var retentionLimit: Int
+    public var limit: Int {
+        get { retentionLimit }
+        set { try? setLimit(newValue) }
+    }
+    private var indexLoadError: Error?
     private let directory: URL
     private var thumbCache: [UUID: CGImage] = [:]
     private var indexURL: URL { directory.appendingPathComponent("index.json") }
 
     public init(directory: URL, limit: Int = 50) {
         self.directory = directory
-        self.limit = max(1, limit)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: indexURL),
-           let decoded = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
-            entries = decoded.filter { FileManager.default.fileExists(atPath: file(for: $0).path) }
+        retentionLimit = max(1, limit)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: indexURL.path) {
+                let decoded = try JSONDecoder().decode([HistoryEntry].self, from: Data(contentsOf: indexURL))
+                entries = decoded.filter { FileManager.default.fileExists(atPath: file(for: $0).path) }
+            }
+        } catch {
+            indexLoadError = error
         }
     }
 
@@ -70,28 +79,54 @@ public final class HistoryStore {
     @discardableResult
     public func add(_ image: CGImage, date: Date = Date(), group: HistoryGroup = .normal,
                     format: ImageFormat = .png, namePrefix: String = "截图") -> HistoryEntry? {
+        try? addChecked(image, date: date, group: group, format: format, namePrefix: namePrefix)
+    }
+
+    @discardableResult
+    public func addChecked(_ image: CGImage, date: Date = Date(), group: HistoryGroup = .normal,
+                           format: ImageFormat = .png, namePrefix: String = "截图") throws -> HistoryEntry {
+        try checkIndex()
         let name = uniqueName(prefix: namePrefix, date: date, format: format)
         let entry = HistoryEntry(date: date, width: image.width, height: image.height, group: group, fileName: name)
-        guard write(image, to: directory.appendingPathComponent(name)) else { return nil }
-        entries.insert(entry, at: 0)
-        prune()
-        saveIndex()
+        let url = file(for: entry)
+        try encode(image, to: url)
+        do {
+            try replaceIndex(keeping: Array(([entry] + entries).prefix(retentionLimit)))
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         return entry
     }
 
-    /// Replaces the stored pixels of an existing entry (after editing).
     public func update(_ id: UUID, with image: CGImage) {
-        guard let i = entries.firstIndex(where: { $0.id == id }), write(image, to: file(id)) else { return }
-        entries[i].width = image.width
-        entries[i].height = image.height
+        try? updateChecked(id, with: image)
+    }
+
+    public func updateChecked(_ id: UUID, with image: CGImage) throws {
+        try checkIndex()
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { throw CocoaError(.fileNoSuchFile) }
+        let url = file(for: entries[i])
+        let previous = try Data(contentsOf: url)
+        try encode(image, to: url)
+        var updated = entries
+        updated[i].width = image.width
+        updated[i].height = image.height
+        do {
+            try replaceIndex(keeping: updated)
+        } catch {
+            thumbCache[id] = nil
+            try previous.write(to: url, options: .atomic)
+            throw error
+        }
         thumbCache[id] = nil
-        saveIndex()
     }
 
     public func setGroup(_ id: UUID, _ group: HistoryGroup) {
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].group != group else { return }
-        entries[i].group = group
-        saveIndex()
+        var updated = entries
+        updated[i].group = group
+        try? replaceIndex(keeping: updated)
     }
 
     public func image(for id: UUID) -> CGImage? {
@@ -113,27 +148,47 @@ public final class HistoryStore {
     }
 
     public func remove(_ id: UUID) {
-        let url = file(id)
-        entries.removeAll { $0.id == id }
-        thumbCache[id] = nil
-        try? FileManager.default.removeItem(at: url)
-        saveIndex()
+        try? removeChecked(id)
     }
 
-    private func prune() {
-        while entries.count > limit, let last = entries.last {
-            try? FileManager.default.removeItem(at: file(for: last))
-            thumbCache[last.id] = nil
-            entries.removeLast()
+    public func removeChecked(_ id: UUID) throws {
+        guard entries.contains(where: { $0.id == id }) else { return }
+        try replaceIndex(keeping: entries.filter { $0.id != id })
+    }
+
+    public func setLimit(_ limit: Int) throws {
+        let next = max(1, limit)
+        if entries.count > next { try replaceIndex(keeping: Array(entries.prefix(next))) }
+        retentionLimit = next
+    }
+
+    private func checkIndex() throws {
+        if let error = indexLoadError { throw error }
+    }
+
+    private func replaceIndex(keeping next: [HistoryEntry]) throws {
+        try checkIndex()
+        try JSONEncoder().encode(next).write(to: indexURL, options: .atomic)
+        // Commit the index first. If cleanup is interrupted, old files remain recoverable on disk.
+        let kept = Set(next.map(\.id))
+        let removed = entries.filter { !kept.contains($0.id) }
+        entries = next
+        for entry in removed {
+            thumbCache[entry.id] = nil
+            try? FileManager.default.removeItem(at: file(for: entry))
         }
-        saveIndex()
     }
 
-    private func saveIndex() {
-        if let data = try? JSONEncoder().encode(entries) { try? data.write(to: indexURL, options: .atomic) }
-    }
-
-    private func write(_ image: CGImage, to url: URL) -> Bool {
-        ImageFormat.from(extension: url.pathExtension).encode(image, to: url)
+    private func encode(_ image: CGImage, to url: URL) throws {
+        let staging = directory.appendingPathComponent(".hoot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        guard ImageFormat.from(extension: url.pathExtension).encode(image, to: staging) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: staging)
+        } else {
+            try FileManager.default.moveItem(at: staging, to: url)
+        }
     }
 }

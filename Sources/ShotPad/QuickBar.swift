@@ -71,6 +71,41 @@ final class QuickToolState: ObservableObject {
         self.fontName = fontName; self.fontSize = fontSize
         restoringStyle = false
     }
+    func styledAnnotation(_ source: Annotation, pixelsPerPoint k: CGFloat) -> Annotation {
+        var annotation = source
+        annotation.color = color
+        switch annotation.kind {
+        case .highlighter: annotation.lineWidth = width * k * 8 / 3
+        case .text(let text, let origin, _):
+            annotation.kind = .text(text, origin: origin, fontSize: fontSize * k)
+            annotation.fontName = fontName.isEmpty ? nil : fontName
+        case .number(let n, let center, _): annotation.kind = .number(n, center: center, diameter: (16 + width * 4) * k)
+        case .mosaic(let rect, _): annotation.kind = .mosaic(rect, block: Int(max(4, width * 2.7 * k)))
+        case .blur(let rect, _): annotation.kind = .blur(rect, radius: Double(width * 3.3 * k))
+        default: annotation.lineWidth = width * k
+        }
+        return annotation
+    }
+
+    func draftStroke(from start: CGPoint, to end: CGPoint, points: [CGPoint],
+                     pixelsPerPoint k: CGFloat, final: Bool) -> Annotation? {
+        let rect = CGRect.spanning(start, end)
+        let large = rect.width > 3 * k || rect.height > 3 * k
+        let kind: Annotation.Kind
+        switch tool {
+        case .mosaic, .blur:
+            guard large else { return nil }
+            if !final { return Annotation(.rect(rect), color: .white, lineWidth: 1.5 * k) }
+            kind = tool == .mosaic ? .mosaic(rect, block: 8) : .blur(rect, radius: 8)
+        default:
+            let freehand = tool == .pen || tool == .highlighter
+            guard freehand ? points.count > 1 : large,
+                  let stroke = DrawingGeometry.stroke(for: tool, from: start, to: end, points: points) else { return nil }
+            kind = stroke
+        }
+        return styledAnnotation(Annotation(kind), pixelsPerPoint: k)
+    }
+
     func showEditStatus(_ message: String) {
         let id = UUID(); statusID = id; editStatus = message
         Task { @MainActor [weak self] in
@@ -217,10 +252,10 @@ struct QuickBarView: View {
             }.help("识别并复制截图中的文字")
             barButton("safari", "URL") { actions.openURL { _ in } }.help("打开截图中的网址或二维码链接")
             barButton("character.bubble", "翻译") { actions.translate() }
-            Button { actions.edit(); if actions.dismissAfterAction { actions.close() } } label: { Label("编辑", systemImage: "pencil.and.outline").labelStyle(.titleAndIcon) }
-                .buttonStyle(.borderedProminent).controlSize(.small).help("编辑（回车）")
+            barButton("pencil.and.outline", "编辑") { actions.edit() }
             Divider().frame(height: 18)
-            barButton("doc.on.doc", "复制") { actions.copyImage() }
+            Button { actions.copyImage(); if actions.dismissAfterAction { actions.close() } } label: { Label("复制", systemImage: "doc.on.doc").labelStyle(.titleAndIcon) }
+                .buttonStyle(.borderedProminent).controlSize(.small).fixedSize().help("复制（回车）")
             if let share = actions.shareImage {
                 Menu {
                     Button("原图（原尺寸）") {
@@ -260,7 +295,7 @@ struct QuickBarView: View {
 
     private func barButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
         Button { action(); if actions.dismissAfterAction { actions.close() } } label: { Label(title, systemImage: icon).labelStyle(.titleAndIcon) }
-            .buttonStyle(.borderless).controlSize(.small).padding(.horizontal, 4)
+            .buttonStyle(.borderless).controlSize(.small).fixedSize().padding(.horizontal, 4)
     }
 }
 

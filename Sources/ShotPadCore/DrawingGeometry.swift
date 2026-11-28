@@ -29,3 +29,28 @@ public enum DrawingGeometry {
         return CGPoint(x: x, y: y)
     }
 }
+
+public extension DrawingGeometry {
+    static func constrainedEndpoint(for tool: Tool, from start: CGPoint, to end: CGPoint,
+                                    shift: Bool, within limit: CGRect? = nil) -> CGPoint {
+        guard shift else { return end }
+        switch tool {
+        case .rect, .ellipse: return squareEndpoint(from: start, to: end, within: limit)
+        case .line, .arrow: return snappedEndpoint(from: start, to: end, within: limit)
+        default: return end
+        }
+    }
+
+    static func stroke(for tool: Tool, from start: CGPoint, to end: CGPoint,
+                       points: [CGPoint]) -> Annotation.Kind? {
+        switch tool {
+        case .rect: return .rect(.spanning(start, end))
+        case .ellipse: return .ellipse(.spanning(start, end))
+        case .line: return .line(start, end)
+        case .arrow: return .arrow(start, end)
+        case .pen: return .pen(points)
+        case .highlighter: return .highlighter(points)
+        default: return nil
+        }
+    }
+}

@@ -53,15 +53,15 @@ final class OverlayView: NSView {
     /// Everything drawn on the shot lives in one editor document spanning the whole display (display pixels, top-left origin),
     /// so annotations, floating blocks, undo and the select / copy / paste logic match the main editor and survive region changes.
     var doc: EditorDocument?
-    fileprivate var preview: CGImage?                 // the whole document rendered (display pixels); nil while nothing was changed
+    private var preview: CGImage? {
+        doc.flatMap { $0.isModified ? $0.composite() : isShowingSharedResult ? $0.state.base : nil }
+    }
     fileprivate var drawing: (start: CGPoint, points: [CGPoint])?
     fileprivate enum ObjectDrag {
-        case annotation(original: Annotation, grab: CGPoint)
-        case patchMove(origin: CGRect, grab: CGPoint)
-        case patchResize(Handle, CGRect)
+        case annotation(AnnotationDrag)
+        case patch(PatchDrag)
         case lift(CGRect, handle: Handle?, grab: CGPoint)      // marquee edge / interior: lifts the content, then stretches or moves it
         case marqueeResize(Handle, CGRect)                      // marquee corner: resizes the frame only
-        case annotationHandle(AnnotationHandle, original: Annotation, grab: CGPoint)
     }
     fileprivate var objectDrag: (kind: ObjectDrag, recorded: Bool)?
     fileprivate var marquee: CGRect?                  // the editor's "选区" marquee, display pixels
@@ -276,7 +276,7 @@ final class OverlayView: NSView {
             case nil: break
             }
         }
-        if let id = selectedID, let a = doc?.annotation(id), matches(a, tools.tool), let hit = a.editingHit(at: q, slop: 7 * editingScale) {
+        if let id = selectedID, let a = doc?.annotation(id), a.matchesEditingTool(tools.tool), let hit = a.editingHit(at: q, slop: 7 * editingScale) {
             switch hit {
             case .handle(.box(let handle)): resizeCursor(handle).set()
             case .handle(.start), .handle(.end), .move: NSCursor.openHand.set()
@@ -349,19 +349,12 @@ final class OverlayView: NSView {
             switch drag {
             case .move(let grab, let rect): editRect = rect.offsetBy(dx: q.x - grab.x, dy: q.y - grab.y)
             case .resize(let h, let rect, let font, let width):
-                if h == .left || h == .right {
-                    editWidth = max(40 * editingScale, (h == .left ? rect.maxX - q.x : q.x - rect.minX) - editPad * 2)
-                    layoutTextBox()
-                    if h == .left { editRect.origin.x = rect.maxX - editRect.width }
-                } else {
-                    let anchor = CGPoint(x: h.movesLeft ? rect.maxX : rect.minX, y: h.movesTop ? rect.maxY : rect.minY)
-                    let dx = (q.x - anchor.x) * (h.movesLeft ? -1 : 1), dy = (q.y - anchor.y) * (h.movesTop ? -1 : 1)
-                    let ratio = max(0.1, (dx * rect.width + dy * rect.height) / max(1, rect.width * rect.width + rect.height * rect.height))
-                    editFont = max(8, min(1000, font * ratio)); editWidth = width.map { $0 * editFont / font }
-                    tools.setFontSizeSilently(editFont / editingScale)
-                    layoutTextBox()
-                    editRect.origin = CGPoint(x: h.movesLeft ? anchor.x - editRect.width : anchor.x, y: h.movesTop ? anchor.y - editRect.height : anchor.y)
-                }
+                let resize = TextBoxResize(handle: h, original: rect, font: font, width: width,
+                                           point: q, minimumWidth: 40 * editingScale, padding: editPad)
+                editFont = resize.fontSize; editWidth = resize.fixedWidth
+                if resize.changesFont { tools.setFontSizeSilently(editFont / editingScale) }
+                layoutTextBox()
+                editRect.origin = resize.origin(for: editRect.size)
             }
             syncTextField(); needsDisplay = true; return
         }
@@ -519,16 +512,22 @@ extension OverlayView {
         return CaptureGeometry.rounded(region, radius: cornerRadius)
     }
 
+    fileprivate func documentForEditor(boardSize: CGSize) -> EditorDocument? {
+        finishText(commit: true)
+        guard let doc, let selection else { return nil }
+        return doc.captureBoard(region: isShowingSharedResult ? doc.bounds : pixelRect(selection),
+                                cornerRadius: isShowingSharedResult ? 0 : cornerRadius, boardSize: boardSize)
+    }
+
     fileprivate func resetAnnotations() {
         finishText(commit: false)
-        doc = nil; preview = nil; drawing = nil; objectDrag = nil; marquee = nil; marqueeStart = nil; selectedID = nil
+        doc = nil; drawing = nil; objectDrag = nil; marquee = nil; marqueeStart = nil; selectedID = nil
         resultPresentation = nil
         nextNumberAfterFix = 1
         tools.canUndo = false; needsDisplay = true
     }
 
     fileprivate func refreshPreview() {
-        preview = doc.flatMap { $0.isModified ? $0.composite() : isShowingSharedResult ? $0.state.base : nil }
         tools.canUndo = doc?.canUndo ?? false
         needsDisplay = true
     }
@@ -558,8 +557,8 @@ extension OverlayView {
         guard let s = selection else { return false }
         let d = ensureDoc()
         let image: CGImage?
-        if let m = marquee { image = d.copyRegion(m) }
-        else if let p = d.patch { image = p.rasterized() }
+        if let m = marquee { image = SelectionImage.region(m).copy(from: d) }
+        else if d.patch != nil { image = SelectionImage.patch.copy(from: d) }
         else { image = annotatedImage ?? shot.image.cropping(to: pixelRect(s)) }      // nothing picked: the whole region, like the editor
         guard let image else { return false }
         Clipboard.write(image)
@@ -568,9 +567,10 @@ extension OverlayView {
 
     /// ⌘X: copy, then take the marquee / floating block off the picture.
     fileprivate func cutSelection() {
-        guard marquee != nil || doc?.patch != nil, copySelection() else { return }
-        let d = ensureDoc()
-        if let m = marquee { d.erase(m); marquee = nil } else { d.deletePatch() }
+        let target = marquee.map(SelectionImage.region) ?? .patch
+        guard let image = target.cut(from: ensureDoc()) else { return }
+        Clipboard.write(image)
+        if case .region = target { marquee = nil }
         refreshPreview()
     }
 
@@ -595,7 +595,7 @@ extension OverlayView {
 
     fileprivate func nudgePatch(dx: CGFloat, dy: CGFloat) -> Bool {
         guard let d = doc, let p = d.patch else { return false }
-        d.setPatchRect(clamped(p.rect.offsetBy(dx: dx, dy: dy), in: regionPixels)); refreshPreview(); return true
+        d.setPatchRect(PatchDrag.contained(p.rect.offsetBy(dx: dx, dy: dy), in: regionPixels)); refreshPreview(); return true
     }
 
     /// ⌘V: the clipboard image becomes a floating block in the middle of the marquee (or the region).
@@ -613,18 +613,11 @@ extension OverlayView {
             let fit = min(1, bounds.width / p.rect.width, bounds.height / p.rect.height)
             let size = CGSize(width: max(1, p.rect.width * fit), height: max(1, p.rect.height * fit))
             let rect = CGRect(x: centre.x - size.width / 2, y: centre.y - size.height / 2, width: size.width, height: size.height)
-            d.setPatchRect(clamped(rect, in: bounds), record: false)
+            d.setPatchRect(PatchDrag.contained(rect, in: bounds), record: false)
         }
         marquee = nil; selectedID = nil
         refreshPreview()
         return true
-    }
-
-    private func clamped(_ r: CGRect, in b: CGRect) -> CGRect {
-        var r = r
-        r.origin.x = min(max(b.minX, r.minX), max(b.minX, b.maxX - r.width))
-        r.origin.y = min(max(b.minY, r.minY), max(b.minY, b.maxY - r.height))
-        return r
     }
 
     /// Floating blocks are fixed once the user moves on, like in the main editor. Returns whether anything was fixed.
@@ -656,7 +649,7 @@ extension OverlayView {
             return
         }
         guard let d = doc, let id = selectedID, let a = d.annotation(id) else { return }
-        var changed = styled(a)
+        var changed = tools.styledAnnotation(a, pixelsPerPoint: editingScale)
         if case .text(let text, let origin, _) = changed.kind {
             changed.kind = .text(text, origin: origin, fontSize: tools.fontSize * editingScale)
             changed.fontName = tools.fontName.isEmpty ? nil : tools.fontName
@@ -699,22 +692,13 @@ extension OverlayView {
         return nil
     }
 
-    /// Whether `a` can be picked up with the current tool (same rule as the main editor).
-    private func matches(_ a: Annotation, _ tool: Tool) -> Bool {
-        switch (a.kind, tool) {
-        case (.pen, .pen), (.highlighter, .highlighter), (_, .hand), (_, .select): return true
-        case (.rect, .rect), (.ellipse, .ellipse), (.line, .line), (.arrow, .arrow), (.text, .text), (.number, .number): return true
-        default: return false
-        }
-    }
-
     /// True when `p` is on something the object layer owns: a marquee edge / corner / interior, the handle of the selected
     /// floating block, or a handle of the selected drawing. These win over the region's own resize handles.
     fileprivate func objectOwns(_ p: CGPoint) -> Bool {
         let q = displayPixel(p), k = editingScale
         if tools.tool == .select, let m = marquee, Handle.hit(in: m, at: q, slop: 7 * k) != nil || m.contains(q) { return true }
         if hitBlock(at: q)?.handle != nil { return true }
-        if let d = doc, let id = selectedID, let a = d.annotation(id), matches(a, tools.tool), a.editingHit(at: q, slop: 7 * k) != nil { return true }
+        if let d = doc, let id = selectedID, let a = d.annotation(id), a.matchesEditingTool(tools.tool), a.editingHit(at: q, slop: 7 * k) != nil { return true }
         return false
     }
 
@@ -737,30 +721,29 @@ extension OverlayView {
         if let d = doc, let h = hit, d.patchIsAboveAnnotations(h.block, at: q, slop: 6 * k),
            tool == .select || tool == .hand || h.block.id == d.selectedPatchID {
             d.selectedPatchID = h.block.id; selectedID = nil; marquee = nil
-            if let handle = h.handle { objectDrag = (.patchResize(handle, h.block.rect), false) }
-            else { objectDrag = (.patchMove(origin: h.block.rect, grab: q), false) }
+            if let handle = h.handle { objectDrag = (.patch(.resize(handle, h.block.rect)), false) }
+            else { objectDrag = (.patch(.move(grab: q, origin: h.block.rect)), false) }
             needsDisplay = true; return
         }
         doc?.selectedPatchID = nil
-        let pickable = tool == .hand || tool == .select || [.pen, .highlighter, .rect, .ellipse, .line, .arrow, .text, .number].contains(tool)
-        if pickable, let d = doc {
-            if let id = selectedID, let sel = d.annotation(id), matches(sel, tool), let hit = sel.editingHit(at: q, slop: 7 * k) {
+        if tool.canPickAnnotation, let d = doc {
+            if let id = selectedID, let sel = d.annotation(id), sel.matchesEditingTool(tool), let hit = sel.editingHit(at: q, slop: 7 * k) {
                 if clicks >= 2, case .text = sel.kind, hit == .move { beginText(at: p, existing: sel); return }
                 switch hit {
-                case .handle(let h): objectDrag = (.annotationHandle(h, original: sel, grab: q), false)
-                case .move: objectDrag = (.annotation(original: sel, grab: q), false)
+                case .handle(let h): objectDrag = (.annotation(AnnotationDrag(handle: h, original: sel, grab: q)), false)
+                case .move: objectDrag = (.annotation(AnnotationDrag(handle: nil, original: sel, grab: q)), false)
                 }
                 marquee = nil; needsDisplay = true; return
             }
             if selectedID != nil { fixObjects(); selectedID = nil }
-            if let hit = d.annotation(at: q, slop: 6 * k, matching: { matches($0, tool) }) {
+            if let hit = d.annotation(at: q, slop: 6 * k, matching: { $0.matchesEditingTool(tool) }) {
                 if clicks >= 2, case .text = hit.kind { beginText(at: p, existing: hit); return }
                 selectedID = hit.id; marquee = nil
                 let size: CGFloat
                 if case .text(_, _, let font) = hit.kind { size = font / k } else { size = tools.fontSize }
                 let width = hit.lineWidth / k * (tool == .highlighter ? 3 / 8 : 1)
                 tools.loadStyle(color: hit.color, width: width, fontName: hit.fontName ?? "", fontSize: size)
-                objectDrag = (.annotation(original: hit, grab: q), false)
+                objectDrag = (.annotation(AnnotationDrag(handle: nil, original: hit, grab: q)), false)
                 needsDisplay = true; return
             }
             selectedID = nil
@@ -777,12 +760,7 @@ extension OverlayView {
 
     /// Shift: square / circle for boxes, horizontal / vertical / 45° for lines and arrows.
     private func shiftConstrained(_ end: CGPoint, from start: CGPoint, shift: Bool) -> CGPoint {
-        guard shift else { return end }
-        switch tools.tool {
-        case .rect, .ellipse: return DrawingGeometry.squareEndpoint(from: start, to: end, within: regionPixels)
-        case .line, .arrow: return DrawingGeometry.snappedEndpoint(from: start, to: end, within: regionPixels)
-        default: return end
-        }
+        DrawingGeometry.constrainedEndpoint(for: tools.tool, from: start, to: end, shift: shift, within: regionPixels)
     }
 
     fileprivate func objectMouseDragged(to p: CGPoint, shift: Bool = false) {
@@ -801,21 +779,15 @@ extension OverlayView {
         let d = ensureDoc()      // the document is created lazily; a fresh marquee has none yet
         defer { objectDrag = drag; refreshPreview() }           // re-render each step so moves show exactly what will be copied
         switch drag.kind {
-        case .annotation(let original, let grab):
-            if !drag.recorded, hypot(q.x - grab.x, q.y - grab.y) < 3 * k { return }       // a click is not a drag
-            var a = original; a.move(by: CGSize(width: (q.x - grab.x).rounded(), height: (q.y - grab.y).rounded()))
-            d.replaceAnnotation(a, record: !drag.recorded); drag.recorded = true
-        case .annotationHandle(let h, let original, let grab):
-            if !drag.recorded, hypot(q.x - grab.x, q.y - grab.y) < 3 * k { return }
-            let updated = original.dragged(h, to: clampedPixel(p))
-            if case .text(_, _, let font) = updated.kind { tools.setFontSizeSilently(font / editingScale) }
-            d.replaceAnnotation(updated, record: !drag.recorded); drag.recorded = true
-        case .patchMove(let origin, let grab):
-            let moved = origin.offsetBy(dx: (q.x - grab.x).rounded(), dy: (q.y - grab.y).rounded())
-            d.setPatchRect(clamped(moved, in: regionPixels), record: !drag.recorded); drag.recorded = true
-        case .patchResize(let h, let original):
-            let r = Patch.resized(original, handle: h, to: CGPoint(x: q.x.rounded(), y: q.y.rounded())).intersection(regionPixels)
-            d.setPatchRect(r, record: !drag.recorded); drag.recorded = true
+        case .annotation(var annotationDrag):
+            if let updated = annotationDrag.update(in: d, to: q, pixelsPerPoint: k, handlePoint: clampedPixel(p)),
+               annotationDrag.handle != nil, case .text(_, _, let font) = updated.kind {
+                tools.setFontSizeSilently(font / k)
+            }
+            drag.kind = .annotation(annotationDrag)
+        case .patch(let patchDrag):
+            patchDrag.apply(to: d, at: q, within: regionPixels, record: !drag.recorded)
+            drag.recorded = true
         case .marqueeResize(let h, let original):
             marquee = Patch.resized(original, handle: h, to: clampedPixel(p)).intersection(regionPixels).integral
             drag.recorded = true
@@ -823,15 +795,9 @@ extension OverlayView {
             guard hypot(q.x - grab.x, q.y - grab.y) > 2 * k, d.liftSelection(m), let patch = d.patch else { return }
             marquee = nil
             // lifting already recorded the undo step
-            if let handle {
-                let r = Patch.resized(patch.rect, handle: handle, to: CGPoint(x: q.x.rounded(), y: q.y.rounded())).intersection(regionPixels)
-                d.setPatchRect(r, record: false)
-                drag = (.patchResize(handle, patch.rect), true)
-            } else {
-                let moved = patch.rect.offsetBy(dx: (q.x - grab.x).rounded(), dy: (q.y - grab.y).rounded())
-                d.setPatchRect(clamped(moved, in: regionPixels), record: false)
-                drag = (.patchMove(origin: patch.rect, grab: grab), true)
-            }
+            let patchDrag = handle.map { PatchDrag.resize($0, patch.rect) } ?? .move(grab: grab, origin: patch.rect)
+            patchDrag.apply(to: d, at: q, within: regionPixels, record: false)
+            drag = (.patch(patchDrag), true)
         }
     }
 
@@ -846,20 +812,7 @@ extension OverlayView {
     // MARK: Drawing tools
 
     // Strokes, text size, numbers and mosaic strength all follow the one width setting (points).
-    private func styled(_ a: Annotation) -> Annotation {
-        var a = a
-        let k = editingScale, w = tools.width
-        a.color = tools.color
-        switch a.kind {
-        case .highlighter: a.lineWidth = w * k * 8 / 3
-        case .text(let t, let o, _): a.kind = .text(t, origin: o, fontSize: tools.fontSize * k); a.fontName = tools.fontName.isEmpty ? nil : tools.fontName
-        case .number(let n, let c, _): a.kind = .number(n, center: c, diameter: (16 + w * 4) * k)
-        case .mosaic(let r, _): a.kind = .mosaic(r, block: Int(max(4, w * 2.7 * k)))
-        case .blur(let r, _): a.kind = .blur(r, radius: Double(w * 3.3 * k))
-        default: a.lineWidth = w * k
-        }
-        return a
-    }
+
 
     fileprivate func beginDraw(at p: CGPoint) {
         selectedID = nil
@@ -867,7 +820,7 @@ extension OverlayView {
         switch tools.tool {
         case .number:
             let d = ensureDoc()
-            let a = styled(Annotation(.number(max(nextNumberAfterFix, d.nextNumber()), center: pt, diameter: 0)))
+            let a = tools.styledAnnotation(Annotation(.number(max(nextNumberAfterFix, d.nextNumber()), center: pt, diameter: 0)), pixelsPerPoint: editingScale)
             d.add(a); selectedID = a.id
             refreshPreview()
         case .text:
@@ -887,24 +840,8 @@ extension OverlayView {
     /// The shape being dragged out (`final` builds the mosaic / blur itself, the preview only outlines it).
     fileprivate func draftAnnotation(final: Bool = false) -> Annotation? {
         guard let d = drawing, let e = d.points.last else { return nil }
-        let k = editingScale
-        let box = CGRect.spanning(d.start, e)
-        let big = box.width > 3 * k || box.height > 3 * k
-        let made: Annotation?
-        switch tools.tool {
-        case .rect: made = big ? Annotation(.rect(box)) : nil
-        case .ellipse: made = big ? Annotation(.ellipse(box)) : nil
-        case .line: made = big ? Annotation(.line(d.start, e)) : nil
-        case .arrow: made = big ? Annotation(.arrow(d.start, e)) : nil
-        case .pen: made = d.points.count > 1 ? Annotation(.pen(d.points)) : nil
-        case .highlighter: made = d.points.count > 1 ? Annotation(.highlighter(d.points)) : nil
-        case .mosaic: made = !big ? nil : final ? Annotation(.mosaic(box, block: 8)) : Annotation(.rect(box), color: .white, lineWidth: 1.5 * k)
-        case .blur: made = !big ? nil : final ? Annotation(.blur(box, radius: 8)) : Annotation(.rect(box), color: .white, lineWidth: 1.5 * k)
-        default: made = nil
-        }
-        guard let m = made else { return nil }
-        if !final, tools.tool == .mosaic || tools.tool == .blur { return m }
-        return styled(m)
+        return tools.draftStroke(from: d.start, to: e, points: d.points,
+                                 pixelsPerPoint: editingScale, final: final)
     }
 
     // MARK: Drawing the document on screen (display-pixel space)
@@ -936,7 +873,7 @@ extension OverlayView {
                 ctx.setLineDash(phase: 0, lengths: [6 * k, 4 * k])
             }
         }
-        if let id = selectedID, let a = doc?.annotation(id), matches(a, tools.tool) {
+        if let id = selectedID, let a = doc?.annotation(id), a.matchesEditingTool(tools.tool) {
             ctx.setLineDash(phase: 0, lengths: [])
             for (_, pt) in a.handles {
                 let box = CGRect(x: pt.x - 4 * k, y: pt.y - 4 * k, width: 8 * k, height: 8 * k)
@@ -972,12 +909,11 @@ extension OverlayView {
 
     private func layoutTextBox() {
         guard let field = textField else { return }
-        let font = tools.fontName.isEmpty ? nil : tools.fontName
-        let natural = Renderer.textSize(field.string, fontSize: editFont, fontName: font).width + 16 * editingScale
-        let inner = editWidth ?? max(40 * editingScale, natural)
-        editWrap = editWidth != nil && natural > inner ? inner : nil
-        let height = Renderer.textSize(field.string, fontSize: editFont, width: editWrap, fontName: font).height
-        editRect.size = CGSize(width: inner + 2 * editPad, height: max(editFont * 1.25, height) + 2 * editPad)
+        let layout = TextBoxLayout(text: field.string, fontName: tools.fontName.isEmpty ? nil : tools.fontName,
+                                   fontSize: editFont, fixedWidth: editWidth, minimumWidth: 40 * editingScale,
+                                   tail: 16 * editingScale, padding: editPad)
+        editWrap = layout.wrapWidth
+        editRect.size = layout.size
     }
 
     private func syncTextField() {
@@ -1008,13 +944,7 @@ extension OverlayView {
             refreshPreview()
         }
         editRect = CGRect(x: origin.x - editPad, y: origin.y - editPad, width: 40 * editingScale, height: editFont * 1.25 + 2 * editPad)
-        let f = NSTextView(frame: .zero)
-        f.isRichText = false; f.importsGraphics = false; f.allowsUndo = true
-        f.drawsBackground = true; f.backgroundColor = NSColor.white.withAlphaComponent(0.85)
-        f.textContainerInset = .zero; f.textContainer?.lineFragmentPadding = 0
-        f.textColor = tools.color.nsColor
-        f.string = prefill
-        f.delegate = self
+        let f = TextBoxLayout.field(text: prefill, color: tools.color.nsColor, delegate: self)
         addSubview(f); textField = f
         layoutTextBox(); syncTextField(); needsDisplay = true
         window?.makeFirstResponder(f)
@@ -1034,9 +964,9 @@ extension OverlayView {
             needsDisplay = true; return
         }
         var a = original ?? Annotation(.text(text, origin: .zero, fontSize: editFont), color: tools.color)
-        a.kind = .text(text, origin: CGPoint(x: editRect.minX + editPad, y: editRect.minY + editPad), fontSize: editFont)
+        a.updateText(text, rect: editRect, fontSize: editFont, wrap: editWrap,
+                     fixedWidth: editWidth, minimumWidth: 40 * editingScale, padding: editPad)
         a.color = tools.color; a.fontName = tools.fontName.isEmpty ? nil : tools.fontName
-        a.boxWidth = editWrap; a.textFixedWidth = editWidth; a.textAreaWidth = max(40 * editingScale, editRect.width - 2 * editPad)
         if original != nil { ensureDoc().replaceAnnotation(a, record: true) }
         else { ensureDoc().add(a) }
         selectedID = a.id
@@ -1087,6 +1017,10 @@ final class CaptureOverlay {
     func annotatedImage() -> CGImage? {
         views.forEach { $0.finishText(commit: true) }
         return views.lazy.compactMap { $0.hasSelection ? $0.annotatedImage : nil }.first
+    }
+
+    func documentForEditor(boardSize: CGSize) -> EditorDocument? {
+        views.first(where: { $0.hasSelection })?.documentForEditor(boardSize: boardSize)
     }
 
     /// Keys that only matter while a region is picked: 1 / 2 change the stroke width, ⌘C / ⌘V / ⌘Z work on the drawn objects,
@@ -1147,27 +1081,34 @@ final class CaptureOverlay {
         }
         // Esc / Return work even when the key window / first responder is not the overlay view
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            guard let self, self.isActive else { return e }
-            if QuickBar.isTrackingMenu { return e } // Menus own arrows, Return and Escape while open.
-            if self.tools.isProcessing {
-                if e.keyCode == 53 { self.tools.cancelProcessing() }
-                if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q" { return e }
-                return nil
-            }
-            if self.views.contains(where: { $0.isEditingText }) { return e }      // typing text: the field editor owns the keys
-            if self.handleAnnotationKey(e) { return nil }
-            if e.keyCode == 53 { self.escape(onClear); return nil }
-            if e.keyCode == 36 || e.keyCode == 76 {
-                if self.views.contains(where: { $0.hasSelection }) { self.onConfirm() }
-                else { (self.views.first { $0.window?.frame.contains(NSEvent.mouseLocation) == true } ?? self.views.first)?.commitHover() }
-                return nil
-            }
-            return e
+            guard let self else { return e }
+            return self.handleCaptureKey(e, onClear: onClear)
         }
         NSApp.activate(ignoringOtherApps: true)
         for w in windows { w.makeKeyAndOrderFront(nil); w.makeFirstResponder(w.contentView); (w.contentView as? OverlayView)?.startDetection() }
         // Keyboard events belong to the display under the pointer, not always the last screen.
         if let w = windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) { w.makeKeyAndOrderFront(nil); w.makeFirstResponder(w.contentView) }
+    }
+
+    func handleCaptureKey(_ event: NSEvent, onClear: () -> Void) -> NSEvent? {
+        guard isActive, !QuickBar.isTrackingMenu else { return event }
+        if tools.isProcessing {
+            if event.keyCode == 53 { tools.cancelProcessing() }
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "q" { return event }
+            return nil
+        }
+        if views.contains(where: { $0.isEditingText }) { return event }
+        if handleAnnotationKey(event) { return nil }
+        if event.keyCode == 53 { escape(onClear); return nil }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if views.contains(where: { $0.hasSelection }) { onConfirm() }
+            else {
+                let view = views.first { $0.window?.frame.contains(NSEvent.mouseLocation) == true } ?? views.first
+                view?.commitHover()
+            }
+            return nil
+        }
+        return event
     }
 
     /// Esc takes back a picked region first; with nothing picked it leaves the capture.

@@ -22,7 +22,7 @@ final class ImageTemplateTests: XCTestCase {
         XCTAssertEqual(restored.workingBackgroundPNG, png)
     }
 
-    func testCaptureSharingUsesDefaultRatherThanSelectedAndWritesAfterAutomaticCopy() async throws {
+    func testCaptureSharingUsesDefaultRatherThanSelectedAndWritesAfterPresenting() async throws {
         let clipboard = ClipboardSnapshot()
         defer { clipboard.restore() }
         let fixture = TemplateFixture()
@@ -33,13 +33,18 @@ final class ImageTemplateTests: XCTestCase {
         XCTAssertEqual(store.library.selectedID, compact.id)
         XCTAssertEqual(store.library.defaultID, first)
         let image = templateImage(.red)
-        var finished = false
-        XCTAssertTrue(CaptureImageSharing.copy(image, templates: store) { finished = true; Clipboard.write(image) })
-        XCTAssertTrue(finished)
+        var presented = false
+        XCTAssertTrue(CaptureImageSharing.copy(image, templates: store) { output in
+            presented = true
+            XCTAssertEqual(output.width, 84)
+            Clipboard.write(image)
+            return true
+        })
+        XCTAssertTrue(presented)
         XCTAssertEqual(Clipboard.readImage()?.width, 84) // 20 + default 32 px on each side
         XCTAssertEqual(Clipboard.readImage()?.height, 74)
         try store.save(id: compact.id, name: compact.name, style: style, backgroundPNG: nil, makeDefault: true)
-        XCTAssertTrue(CaptureImageSharing.copy(image, templates: store))
+        XCTAssertTrue(CaptureImageSharing.copy(image, templates: store) { _ in true })
         XCTAssertEqual(Clipboard.readImage()?.width, 30)
         XCTAssertEqual(Clipboard.readImage()?.height, 20)
         XCTAssertLessThan(sample(try XCTUnwrap(Clipboard.readImage()), x: 10, y: 10).1, 80) // screenshot content stays red
@@ -52,9 +57,9 @@ final class ImageTemplateTests: XCTestCase {
         var invalid = ImageExportStyle(); invalid.background = .image
         fixture.defaults.set(try JSONEncoder().encode(invalid), forKey: "imageExportStyle")
         let store = fixture.store(), count = NSPasteboard.general.changeCount
-        var finished = false
-        XCTAssertFalse(CaptureImageSharing.copy(templateImage(.white), templates: store) { finished = true })
-        XCTAssertFalse(finished)
+        var presented = false
+        XCTAssertFalse(CaptureImageSharing.copy(templateImage(.white), templates: store) { _ in presented = true; return true })
+        XCTAssertFalse(presented)
         XCTAssertEqual(NSPasteboard.general.changeCount, count)
     }
 

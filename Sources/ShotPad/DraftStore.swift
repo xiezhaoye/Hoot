@@ -19,9 +19,9 @@ enum DraftStore {
     }
     static func documentURL(_ id: UUID) -> URL { directory.appendingPathComponent("\(id).hootdraft") }
     static func sessionURL(_ id: UUID) -> URL { directory.appendingPathComponent("windows/\(id).plist") }
-    static func save(_ model: EditorModel) throws {
+    static func save(_ model: EditorModel, archive: Data) throws {
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("windows"), withIntermediateDirectories: true)
-        try model.doc.archive().write(to: documentURL(model.documentID), options: .atomic)
+        try archive.write(to: documentURL(model.documentID), options: .atomic)
         let session = Session(id: model.sessionID, documentID: model.documentID, historyID: model.currentID,
                               frame: model.canvas?.window.map { NSStringFromRect($0.frame) } ?? "", zoom: model.zoomPercent, tool: model.tool.rawValue, savedURL: model.savedURL,
                               scrollOrigin: model.canvas?.enclosingScrollView?.contentView.bounds.origin)

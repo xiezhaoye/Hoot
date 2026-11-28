@@ -62,40 +62,12 @@ private final class PinView: NSView {
         return CGPoint(x: min(max(0, p.x * f), CGFloat(baseImage.width)), y: min(max(0, p.y * f), CGFloat(baseImage.height)))
     }
 
-    private func styled(_ a: Annotation) -> Annotation {
-        var a = a
-        let k = unit, w = tools.width
-        a.color = tools.color
-        switch a.kind {
-        case .highlighter: a.lineWidth = w * k * 8 / 3
-        case .number(let n, let c, _): a.kind = .number(n, center: c, diameter: (16 + w * 4) * k)
-        case .mosaic(let r, _): a.kind = .mosaic(r, block: Int(max(4, w * 2.7 * k)))
-        case .blur(let r, _): a.kind = .blur(r, radius: Double(w * 3.3 * k))
-        default: a.lineWidth = w * k
-        }
-        return a
-    }
+
 
     private func draftAnnotation(final: Bool = false) -> Annotation? {
         guard let d = drawing, let e = d.points.last else { return nil }
-        let k = unit
-        let box = CGRect.spanning(d.start, e)
-        let big = box.width > 3 * k || box.height > 3 * k
-        let made: Annotation?
-        switch tools.tool {
-        case .rect: made = big ? Annotation(.rect(box)) : nil
-        case .ellipse: made = big ? Annotation(.ellipse(box)) : nil
-        case .line: made = big ? Annotation(.line(d.start, e)) : nil
-        case .arrow: made = big ? Annotation(.arrow(d.start, e)) : nil
-        case .pen: made = d.points.count > 1 ? Annotation(.pen(d.points)) : nil
-        case .highlighter: made = d.points.count > 1 ? Annotation(.highlighter(d.points)) : nil
-        case .mosaic: made = !big ? nil : final ? Annotation(.mosaic(box, block: 8)) : Annotation(.rect(box), color: .white, lineWidth: 1.5 * k)
-        case .blur: made = !big ? nil : final ? Annotation(.blur(box, radius: 8)) : Annotation(.rect(box), color: .white, lineWidth: 1.5 * k)
-        default: made = nil
-        }
-        guard let m = made else { return nil }
-        if !final, tools.tool == .mosaic || tools.tool == .blur { return m }
-        return styled(m)
+        return tools.draftStroke(from: d.start, to: e, points: d.points,
+                                 pixelsPerPoint: unit, final: final)
     }
 
     private func ensureDoc() -> EditorDocument {
@@ -115,17 +87,12 @@ private final class PinView: NSView {
     private var lastID: UUID?
     private func restyleLast() {
         guard let d = doc, let id = lastID, let a = d.annotation(id) else { return }
-        d.replaceAnnotation(styled(a), record: true); refresh()
+        d.replaceAnnotation(tools.styledAnnotation(a, pixelsPerPoint: unit), record: true); refresh()
     }
 
     private func constrained(_ end: CGPoint, from start: CGPoint, shift: Bool) -> CGPoint {
-        guard shift else { return end }
         let limit = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
-        switch tools.tool {
-        case .rect, .ellipse: return DrawingGeometry.squareEndpoint(from: start, to: end, within: limit)
-        case .line, .arrow: return DrawingGeometry.snappedEndpoint(from: start, to: end, within: limit)
-        default: return end
-        }
+        return DrawingGeometry.constrainedEndpoint(for: tools.tool, from: start, to: end, shift: shift, within: limit)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -135,7 +102,7 @@ private final class PinView: NSView {
         let p = pixel(event)
         if tools.tool == .number {
             let d = ensureDoc()
-            let a = styled(Annotation(.number(d.nextNumber(), center: p, diameter: 0)))
+            let a = tools.styledAnnotation(Annotation(.number(d.nextNumber(), center: p, diameter: 0)), pixelsPerPoint: unit)
             d.add(a); lastID = a.id; refresh()
         } else if tools.tool != .text, tools.tool != .select { drawing = (p, [p]) }
     }

@@ -1,6 +1,6 @@
 import CoreGraphics
 
-/// The fixed-size white canvas every captured screenshot is placed on (top-left); it grows (with a margin) if the shot is larger.
+/// White board sizing and image placement. Oversized shots add a margin on the affected axes.
 public enum Board {
     /// An empty white board.
     public static func blank(size: CGSize) -> CGImage? {

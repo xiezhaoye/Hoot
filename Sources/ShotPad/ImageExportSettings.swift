@@ -98,10 +98,10 @@ extension EditorModel {
 
 @MainActor
 enum CaptureImageSharing {
-    /// Finish the capture first; the formatted PNG must be the final pasteboard write.
-    static func copy(_ image: CGImage, templates: ImageExportTemplateStore? = nil, beforeCopy: () -> Void = {}) -> Bool {
-        guard let rendered = (templates ?? .shared).renderDefault(image) else { return false }
-        beforeCopy()
+    static func copy(_ image: CGImage, templates: ImageExportTemplateStore? = nil,
+                     alreadyPresented: Bool = false, present: (CGImage) -> Bool) -> Bool {
+        if alreadyPresented { Clipboard.write(image); return true }
+        guard let rendered = (templates ?? .shared).renderDefault(image), present(rendered) else { return false }
         Clipboard.write(rendered)
         return true
     }
